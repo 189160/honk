@@ -436,7 +436,7 @@ REALITY；REALITY 用自己的握手后检查替代 PKI。
 - h2 ALPS 使用历史 `0x4469` codepoint；本次核对的[uTLS Chrome_133
   profile](https://github.com/refraction-networking/utls/blob/aa6edf4b11af/u_parrots.go)
   使用 `0x44cd`；
-- 没有真实 ECHConfigList 时的 ECH GREASE。
+- 正交启用的 ECH GREASE（未选中真实 ECHConfig 时由 BoringSSL 发送 GREASE，包括有效 `ECHConfigList` 不含受支持参数的情况）。
 
 其他 `utls_imitate` 名称会记录 warning，并使用这个 profile。
 `tls_implementation = "tls"` 保持普通的 BoringSSL ClientHello。两者都不承诺完整
@@ -444,13 +444,9 @@ REALITY；REALITY 用自己的握手后检查替代 PKI。
 
 ### ECH 与证书 pin
 
-节点可以内联提供静态 ECHConfigList，也可以通过文件提供。显式配置无效时，registry
-构建会失败。服务端返回 `ECH_REJECTED` 时 fail-closed；服务端提供的 retry config
-会记录日志，但不持久化。
+节点可以内联（`ech_config`）或通过文件（`ech_config_path`）提供静态 Base64 编码的 RFC 9849 `ECHConfigList`。`honk-config` 在 `Node` admission 阶段对内联值执行 Base64 解码（解码后最多 65,537 字节）和零分配的 RFC 9849 结构化校验，其语义与 BoringSSL 的 `ssl_is_valid_ech_config_list` 一致；TCP TLS 和 QUIC 在文件加载与 registry 预检（`Node::uses_tls()`，覆盖 QUIC、AnyTLS 与普通非 REALITY TLS，REALITY 忽略普通 TLS pin 与 ECH）时复用同一校验器。在 QUIC crypto 路径上，`BoringQuicClientConfig::new` 会在 `SslContextBuilder` 之前先用零分配结构化校验器快速拒绝非法列表，再通过 BoringSSL 做权威校验，确保所有调用方在 `start_session` 前对格式错误字节 fail-closed。服务端返回 `ECH_REJECTED` 时 fail-closed；服务端提供的 retry config 会记录日志，但不持久化。
 
-只启用 ECH discovery 时，connector 会在连接期间通过 bootstrap 路径查询 DNS HTTPS
-记录。正结果采用受限的记录 TTL，负结果缓存五分钟。discovery 是 best-effort，采用
-fail-open：查询失败时，这条连接不使用真实 ECH，Chrome 模式仍可发送 ECH GREASE。
+只启用 ECH discovery 时（TCP TLS 和 QUIC 共用 `uses_ech_discovery()` 与 `node.tls_server_name()`），connector 会在连接期间通过 bootstrap 路径查询 DNS HTTPS 记录。正结果在按受限的记录 TTL 缓存前先经过结构化校验；格式错误的 HTTPS RR `ech` 载荷在 `DEBUG` 级别忽略并负缓存五分钟，与查询未命中一致。discovery 是 best-effort，采用 fail-open：查询失败或记录格式错误时，这条连接不使用真实 ECH。在 Chrome（`utls`）模式下，TCP TLS 与 QUIC 均与 `set_ech_config_list` 正交地启用 ECH GREASE，因此在未发现配置或有效 `ECHConfigList` 不含受支持参数时，BoringSSL 仍会发送 GREASE。
 
 `pinSHA256`，对应 `tls_pin_sha256`，会比较叶证书的 SHA-256 digest，并替代 PKI
 chain 校验和主机名校验。无效 pin 一律 fail-closed。TCP TLS 和 QUIC crypto
@@ -851,11 +847,19 @@ Hysteria2 的 HTTP/3 层刻意做得小，而且只在本模块内实现：contr
 
 Hysteria2 沿用 sing-quic 的 lazy TCP 建立方式：打开双向流后，拨号就返回；首次写入合并请求和载荷，首次读取校验并移除响应，从而省下一次 RTT。
 
-`salamander.rs` 实现自带的 Salamander 混淆。它在每个 wire datagram 前面加 8 字节
-随机 salt，并用重复的 `BLAKE2b-256(password || salt)` 和 payload 做 XOR。client
-端口跳跃由 `hy2_port_hopping` 和 `hy2_hop_interval` 控制，从第一次发送起就选择配
-置的目标端口。服务端必须把这个端口范围 DNAT 到 listener。接收 metadata 会把回包
-源端口重写成 nominal remote 端口，让 QUIC 只看到一个稳定的 peer。
+`salamander.rs` 配合 `salamander/cipher.rs` 和 `salamander/linux.rs` 实现自带的
+Salamander 混淆与批量 UDP I/O：`cipher.rs` 预计算 BLAKE2b-256 密码前缀状态，在每
+个 wire datagram 前面加 8 字节随机 salt，并以 32 字节分块用重复的
+`BLAKE2b-256(password || salt)` 与 payload 做 XOR。客户端跳端口由
+`hy2_port_hopping` 和 `hy2_hop_interval` 控制，从第一次发送起按出站批次选择配置
+的目标端口（未开启跳端口时不加锁）。服务端必须把这个端口范围 DNAT 到 listener。
+接收 metadata 会把回包源端口重写成 nominal remote 端口，让 QUIC 只看到一个稳定的
+peer。在 Linux 上，`salamander/linux.rs` 通过临时探针 socket 初始化
+`quinn::udp::UdpSocketState`（保持流量 socket 原有分片与 mark 选项不变），提供
+`recvmmsg` 批量接收与受 16 个 segment 和 65,507 字节双重上限约束的 GSO `sendmsg`
+发送，在运行时 GSO 或 `recvmmsg` 失败时锁存降级为单包 I/O 并记一次 warning。共享
+的 `quic/defrag.rs` 直接把重组结果拷入调用方接收缓冲：单片 `Bytes` 保持零拷贝，
+多片在入表时转为紧凑自有缓冲，避免共享接收 slab 绕过单会话内存上限。
 
 quinn 的 1.25 MiB 窗口会让 stream 在 100 ms RTT 下大约受限于 12.5 MB/s。connection window 也限制内存；处理缓慢的接收方会缓冲约三倍 connection window 的数据。窗口从 8 MiB 起步，honk 的 quinn fork 通过 `TransportConfig::receive_window_autotune` 按 quic-go 的方式增长：一个 epoch 内，应用读走超过半个窗口，且读走这部分耗时少于 `4 × 比例 × RTT` 时，窗口翻倍。上限取 32 MiB 和配置窗口中较大的那个。增长只由应用实际读走的字节驱动，处理缓慢的接收方不会放大窗口，窗口也不会缩小。可以用 `tuic_init_stream_recv_window`/`tuic_init_conn_recv_window` 以及 hy2 的 `hy2_init_*` 覆盖默认值。
 
